@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(gh repo *)",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "PowerShell(python -c \"import cv2; print\\('opencv:', cv2.__version__\\)\" 2>&1)",
+      "PowerShell(python -c \"import tensorflow as tf; print\\('tensorflow:', tf.__version__\\)\" 2>&1)",
+      "PowerShell(python -c \"import ultralytics; print\\('ultralytics:', ultralytics.__version__\\)\" 2>&1)",
+      "PowerShell(python -c \"import numpy as np; print\\('numpy:', np.__version__\\)\" 2>&1)"
+    ]
+  }
+}
