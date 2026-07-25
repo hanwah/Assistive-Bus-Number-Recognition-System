@@ -1,4 +1,8 @@
+torch
+torchvision
+easyocr
 opencv-python
-tensorflow
-tf-keras
 numpy
+tqdm
+pandas
+PyYAML

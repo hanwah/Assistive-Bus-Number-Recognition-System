@@ -1,5 +1,6 @@
 import argparse
 import os
+import re
 import sys
 import warnings
 from pathlib import Path
@@ -38,8 +39,28 @@ YOLO_WEIGHTS = MODELS_DIR / "best.pt"   # YOLOv5 custom weights
 # CONSTANTS
 # =============================================================================
 DISPLAY_SIZE = (800, 600)   # Resolution used for display and video output
-CONF_THRESHOLD = 0.9        # Minimum YOLO confidence to keep a detection
-OCR_MIN_CONF = 0.2          # Minimum EasyOCR confidence to display a result
+CONF_THRESHOLD = 0.9        # Preferred YOLO confidence for detections
+CONF_FALLBACK = 0.5         # If nothing clears CONF_THRESHOLD, take the single
+                            # best detection above this (night shots, glare)
+OCR_MIN_CONF = 0.2          # Minimum EasyOCR confidence to consider a token
+OCR_EARLY_EXIT_CONF = 0.85  # Stop trying more preprocessing variants once a
+                            # pattern-matching read reaches this confidence
+OCR_TARGET_WIDTH = 320      # Crops are upscaled to at least this width
+
+# Restrict EasyOCR to characters that can appear on a route panel.
+# This alone removes a large class of misreads (punctuation, lowercase).
+OCR_ALLOWLIST = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+# Valid bus route number shapes: 106, 97E, NR7, CT18, 2N ...
+BUS_NUMBER_RE = re.compile(r"^(?:[A-Z]{1,2}\d{1,3}|\d{1,3})[A-Z]{0,2}$")
+
+# Common OCR letter→digit confusions on LED/dot-matrix panels.
+# Applied only when the corrected token becomes a valid route number.
+LETTER_TO_DIGIT = {
+    "O": "0", "D": "0", "Q": "0",
+    "I": "1", "L": "1",
+    "Z": "2", "S": "5", "B": "8", "G": "6",
+}
 
 BBOX_COLOR = (255, 0, 255)  # Magenta bounding boxes
 TEXT_COLOR = (255, 0, 255)
@@ -165,6 +186,58 @@ def _merge_adjacent_numeric(results, gap_threshold: float = 30.0) -> list:
     return merged
 
 
+def _normalize_token(text: str) -> str:
+    """
+    Clean an OCR token and repair common letter/digit confusions.
+
+    If the raw token is already a valid route number it is kept as-is
+    (so genuine letters like the 'E' in '97E' survive). Otherwise letters
+    are mapped through LETTER_TO_DIGIT and the corrected form is used
+    only if it becomes a valid route number (e.g. 'IO6' → '106').
+    """
+    text = re.sub(r"\s+", "", text).upper()
+    if not text:
+        return ""
+    # If the token already contains a digit, letters like O/I/S/B next to it
+    # are far more likely misread digits than genuine route letters — try the
+    # correction first ('IO6' → '106'). Pure-letter tokens are left alone so
+    # destination words ('TOA') aren't turned into fake route numbers.
+    if any(ch.isdigit() for ch in text):
+        corrected = "".join(LETTER_TO_DIGIT.get(ch, ch) for ch in text)
+        if BUS_NUMBER_RE.match(corrected):
+            return corrected
+    if BUS_NUMBER_RE.match(text):
+        return text
+    return text
+
+
+def _preprocess_variants(roi: np.ndarray) -> List[np.ndarray]:
+    """
+    Build several preprocessed versions of the panel crop. LED/dot-matrix
+    panels read very differently depending on polarity and binarization,
+    so we try each and let the candidates vote.
+    """
+    h, w = roi.shape[:2]
+    if w < OCR_TARGET_WIDTH:
+        scale = int(np.ceil(OCR_TARGET_WIDTH / w))
+        roi = cv2.resize(roi, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC)
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(4, 4)).apply(gray)
+
+    # Otsu binarization with a morphological close to bridge the gaps
+    # between individual LED dots so digits form solid strokes.
+    _, otsu = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    closed = cv2.morphologyEx(otsu, cv2.MORPH_CLOSE, kernel)
+
+    return [
+        cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR),                    # contrast-boosted
+        cv2.cvtColor(closed, cv2.COLOR_GRAY2BGR),                   # binary, dots bridged
+        cv2.cvtColor(cv2.bitwise_not(closed), cv2.COLOR_GRAY2BGR),  # inverted polarity
+    ]
+
+
 def read_panel_text(
     roi: np.ndarray,
     reader: easyocr.Reader,
@@ -173,50 +246,57 @@ def read_panel_text(
     Run EasyOCR on the cropped bus panel and return the bus number.
 
     Strategy:
-      1. Merge adjacent numeric tokens (e.g. '10' + '6' → '106').
-      2. Prefer short numeric/alphanumeric tokens (1–4 chars).
-      3. Among candidates pick the visually largest (biggest bbox area).
-      4. Fall back to highest-confidence result if no numeric token found.
+      1. OCR several preprocessing variants of the crop (contrast-boosted,
+         binarized, inverted) with a route-panel character allowlist.
+      2. Merge adjacent numeric fragments ('10' + '6' → '106') and repair
+         letter/digit confusions ('IO6' → '106').
+      3. Score every candidate by confidence × relative size, doubled if it
+         matches a valid route-number pattern; identical reads from
+         different variants vote by accumulating score.
+      4. Stop early once a pattern-matching read is confident enough.
     """
     if roi is None or roi.size == 0 or roi.shape[0] == 0 or roi.shape[1] == 0:
         return None
 
     try:
-        # Upscale small crops and boost contrast — helps OCR on LED panels
-        h, w = roi.shape[:2]
-        if w < 200:
-            roi = cv2.resize(roi, (w * 3, h * 3), interpolation=cv2.INTER_CUBIC)
+        # text -> [total_score, best_confidence, matches_pattern]
+        candidates = {}
 
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(4, 4))
-        gray = clahe.apply(gray)
-        roi = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        for variant in _preprocess_variants(roi):
+            results = reader.readtext(variant, detail=1, allowlist=OCR_ALLOWLIST)
+            results = [r for r in results if r[2] >= OCR_MIN_CONF and r[1].strip()]
+            if not results:
+                continue
 
-        results = reader.readtext(roi, detail=1)
+            results = _merge_adjacent_numeric(results)
+            max_area = max(_bbox_area(r[0]) for r in results) or 1.0
 
-        if not results:
+            for bbox, text, conf in results:
+                text = _normalize_token(text)
+                # Route numbers are short; long strings are destination text
+                if not text or len(text) > 4:
+                    continue
+                is_route = bool(BUS_NUMBER_RE.match(text))
+                # Bigger text on the panel is more likely the route number
+                score = conf * (0.5 + 0.5 * _bbox_area(bbox) / max_area)
+                if is_route:
+                    score *= 2.0
+                entry = candidates.setdefault(text, [0.0, 0.0, is_route])
+                entry[0] += score
+                entry[1] = max(entry[1], conf)
+
+            # Early exit: a confident, valid route number ends the search
+            if any(m and c >= OCR_EARLY_EXIT_CONF for _, c, m in candidates.values()):
+                break
+
+        if not candidates:
             return None
 
-        # Filter to confident results only
-        results = [r for r in results if r[2] >= OCR_MIN_CONF and r[1].strip()]
-        if not results:
-            return None
-
-        # Merge numeric fragments that belong to the same number
-        results = _merge_adjacent_numeric(results)
-
-        # Prefer short tokens that are mostly digits (bus number pattern)
-        numeric = [
-            r for r in results
-            if len(r[1].strip()) <= 4
-            and sum(ch.isdigit() for ch in r[1]) >= len(r[1].strip()) * 0.5
-        ]
-
-        pool = numeric if numeric else results
-
-        # Among the pool pick the visually largest text (biggest bbox area)
-        best = max(pool, key=lambda r: _bbox_area(r[0]))
-        text, confidence = best[1].strip().upper(), best[2]
+        # Prefer valid route numbers; among those, highest accumulated score
+        route_hits = {t: v for t, v in candidates.items() if v[2]}
+        pool = route_hits if route_hits else candidates
+        text = max(pool, key=lambda t: pool[t][0])
+        confidence = pool[text][1]
 
         return f"{text} ({int(confidence * 100)}%)"
 
@@ -266,11 +346,20 @@ def detect_and_read(
 
     # YOLOv5 expects RGB; OpenCV gives BGR
     img_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    yolo.conf = CONF_THRESHOLD
+    yolo.conf = CONF_FALLBACK
     results = yolo(img_rgb)
 
     # results.xyxy[0] — tensor columns: x1 y1 x2 y2 conf cls
     detections = results.xyxy[0].cpu().numpy()
+
+    # Prefer high-confidence detections; if there are none (dark scenes,
+    # small/glowing panels), fall back to the single best detection so the
+    # OCR stage still gets a chance instead of the bus going undetected.
+    strong = detections[detections[:, 4] >= CONF_THRESHOLD]
+    if len(strong) > 0:
+        detections = strong
+    elif len(detections) > 0:
+        detections = detections[detections[:, 4].argmax()][None, :]
 
     for det in detections:
         x1, y1, x2, y2, conf, class_id = det
